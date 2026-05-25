@@ -1,0 +1,9 @@
+__pycache__/
+*.pyc
+debug_screenshots/
+setup_output.txt
+.env
+*.env
+.venv/
+state/
+*.log

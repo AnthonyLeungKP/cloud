@@ -1,0 +1,148 @@
+name: EH Payroll Tax Monthly Download
+
+on:
+  # Daily at 07:00 UTC = 15:00 Hong Kong / 17:00 Sydney (AEST) / 18:00 (AEDT).
+  # The job itself checks whether today is the last working day of the month;
+  # if not, it exits in seconds. So this runs every weekday but only *does* work
+  # on the last business day of each calendar month.
+  schedule:
+    - cron: "0 7 * * 1-5"
+
+  # Manual trigger for testing
+  workflow_dispatch:
+    inputs:
+      force:
+        description: "Force run even if not last working day"
+        required: false
+        default: "false"
+      entity:
+        description: "Run only this entity (leave blank for all)"
+        required: false
+
+permissions:
+  contents: read
+
+jobs:
+  download:
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Check if today is last working day (AU national holidays)
+        id: gate
+        run: |
+          python3 <<'PY'
+          import datetime as dt
+          import calendar
+          import os
+          import sys
+          from zoneinfo import ZoneInfo
+
+          force = os.environ.get("FORCE", "false").lower() == "true"
+
+          # AU national public holidays (computed - extends each year)
+          def easter(y):
+              # Anonymous Gregorian algorithm
+              a = y % 19; b = y // 100; c = y % 100
+              d = b // 4; e = b % 4; f = (b + 8) // 25
+              g = (b - f + 1) // 3
+              h = (19*a + b - d - g + 15) % 30
+              i = c // 4; k = c % 4
+              l = (32 + 2*e + 2*i - h - k) % 7
+              m = (a + 11*h + 22*l) // 451
+              month = (h + l - 7*m + 114) // 31
+              day = ((h + l - 7*m + 114) % 31) + 1
+              return dt.date(y, month, day)
+
+          def observed_weekday(d: dt.date) -> dt.date:
+              # AU rule: if it falls on weekend, the next Monday is the holiday
+              if d.weekday() == 5:    # Sat -> Mon
+                  return d + dt.timedelta(days=2)
+              if d.weekday() == 6:    # Sun -> Mon
+                  return d + dt.timedelta(days=1)
+              return d
+
+          def au_national_holidays(year: int) -> set[dt.date]:
+              h = set()
+              h.add(observed_weekday(dt.date(year, 1, 1)))     # New Year's Day
+              h.add(observed_weekday(dt.date(year, 1, 26)))    # Australia Day
+              e = easter(year)
+              h.add(e - dt.timedelta(days=2))                  # Good Friday
+              h.add(e + dt.timedelta(days=1))                  # Easter Monday
+              h.add(observed_weekday(dt.date(year, 4, 25)))    # Anzac Day
+              h.add(observed_weekday(dt.date(year, 12, 25)))   # Christmas Day
+              h.add(observed_weekday(dt.date(year, 12, 26)))   # Boxing Day
+              return h
+
+          # Use Hong Kong time as the user's wall clock
+          today = dt.datetime.now(ZoneInfo("Asia/Hong_Kong")).date()
+          holidays = au_national_holidays(today.year)
+
+          def is_working_day(d: dt.date) -> bool:
+              return d.weekday() < 5 and d not in holidays
+
+          last = dt.date(today.year, today.month, calendar.monthrange(today.year, today.month)[1])
+          while not is_working_day(last):
+              last -= dt.timedelta(days=1)
+
+          print(f"Today (HKT): {today}  ({today.strftime('%A')})")
+          print(f"Last working day of month: {last}  ({last.strftime('%A')})")
+          print(f"Forced: {force}")
+
+          run = (today == last) or force
+          print(f"Should run: {run}")
+
+          # Use GITHUB_OUTPUT to set step output
+          with open(os.environ["GITHUB_OUTPUT"], "a") as f:
+              f.write(f"should_run={'true' if run else 'false'}\n")
+          PY
+        env:
+          FORCE: ${{ github.event.inputs.force }}
+
+      - name: Set up Python
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Cache Playwright browsers
+        if: steps.gate.outputs.should_run == 'true'
+        uses: actions/cache@v4
+        with:
+          path: ~/.cache/ms-playwright
+          key: playwright-${{ runner.os }}-1.48.0
+
+      - name: Install dependencies
+        if: steps.gate.outputs.should_run == 'true'
+        run: |
+          pip install -r requirements.txt
+          python -m playwright install chromium --with-deps
+
+      - name: Run agent
+        if: steps.gate.outputs.should_run == 'true'
+        env:
+          EH_USERNAME: ${{ secrets.EH_USERNAME }}
+          EH_PASSWORD: ${{ secrets.EH_PASSWORD }}
+          EH_TOTP_SECRET: ${{ secrets.EH_TOTP_SECRET }}
+          GRAPH_TENANT_ID: ${{ secrets.GRAPH_TENANT_ID }}
+          GRAPH_CLIENT_ID: ${{ secrets.GRAPH_CLIENT_ID }}
+          GRAPH_REFRESH_TOKEN: ${{ secrets.GRAPH_REFRESH_TOKEN }}
+          GRAPH_SITE_ID: ${{ secrets.GRAPH_SITE_ID }}
+          GRAPH_DRIVE_ID: ${{ secrets.GRAPH_DRIVE_ID }}
+        run: |
+          ENTITY_ARG=""
+          if [ -n "${{ github.event.inputs.entity }}" ]; then
+            ENTITY_ARG="--entity \"${{ github.event.inputs.entity }}\""
+          fi
+          eval python agent.py --debug $ENTITY_ARG
+
+      - name: Upload debug screenshots
+        if: always() && steps.gate.outputs.should_run == 'true'
+        uses: actions/upload-artifact@v4
+        with:
+          name: debug-screenshots-${{ github.run_id }}
+          path: debug_screenshots/
+          if-no-files-found: ignore
+          retention-days: 14
